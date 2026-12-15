@@ -303,6 +303,66 @@ export async function ensureCompileCommands(projectDir, observer, envDir) {
 }
 
 /**
+ * Resolve the PlatformIO packages directory used by a project's compiler.
+ *
+ * `core.getCoreDir()` is the extension's configured/global PlatformIO core,
+ * which can differ from the effective `core_dir` in a project's
+ * platformio.ini. The original compilation database records the actual
+ * compiler path, so use its `<core>/packages/<toolchain>/bin/...` location as
+ * the project-specific source of truth. Fall back to the extension core when
+ * a database is unavailable or does not contain a path into a tool package.
+ */
+async function getProjectPackagesDir(projectDir, entries = undefined) {
+  if (!Array.isArray(entries)) {
+    try {
+      const raw = await fs.readFile(
+        path.join(projectDir, 'compile_commands.json'),
+        'utf-8',
+      );
+      entries = JSON.parse(raw);
+    } catch {
+      entries = [];
+    }
+  }
+
+  for (const entry of entries) {
+    const args = Array.isArray(entry.arguments)
+      ? entry.arguments
+      : typeof entry.command === 'string'
+        ? shellTokenize(entry.command)
+        : [];
+    const compiler = args[0];
+    if (!compiler) {
+      continue;
+    }
+
+    // Bare compiler names do not identify their owning core. Relative paths
+    // can, but only after resolving them against the command's working dir.
+    const compilerPath = path.isAbsolute(compiler)
+      ? compiler
+      : compiler.includes('/') || compiler.includes('\\')
+        ? path.resolve(entry.directory || projectDir, compiler)
+        : undefined;
+    if (!compilerPath) {
+      continue;
+    }
+
+    const binDir = path.dirname(compilerPath);
+    const packageDir = path.dirname(binDir);
+    const packageName = path.basename(packageDir);
+    if (
+      path.basename(binDir).toLowerCase() === 'bin' &&
+      (packageName.startsWith('toolchain-') || packageName.startsWith('tool-')) &&
+      path.basename(path.dirname(packageDir)).toLowerCase() === 'packages'
+    ) {
+      return path.dirname(packageDir);
+    }
+  }
+
+  return path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+}
+
+/**
  * Post-process compile_commands.json so clangd works correctly:
  *  1. Resolve bare compiler names to absolute paths so --query-driver matches.
  *  2. Convert relative -I include paths to absolute so clangd finds headers.
@@ -982,7 +1042,7 @@ export async function fixupCompileCommands(projectDir, envDir) {
   }
 
   const resolveCache = new Map();
-  const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+  const packagesDir = await getProjectPackagesDir(projectDir, entries);
 
   async function resolveCompiler(bare) {
     if (resolveCache.has(bare)) {
@@ -1337,8 +1397,7 @@ export async function fixupCompileCommands(projectDir, envDir) {
  *
  * Returns the absolute path to the clangd binary, or null if not found.
  */
-async function findEspClangd() {
-  const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+async function findEspClangd(packagesDir) {
   const exe = IS_WINDOWS ? 'clangd.exe' : 'clangd';
   const candidates = [
     path.join(packagesDir, 'tool-clangd-esp', 'bin', exe),
@@ -1757,7 +1816,8 @@ export async function ensureClangdConfig(projectDir, observer) {
     return;
   }
   const configPath = path.join(projectDir, '.clangd');
-  const espClangd = await findEspClangd();
+  const packagesDir = await getProjectPackagesDir(projectDir);
+  const espClangd = await findEspClangd(packagesDir);
   const useEspFlags = !!espClangd && (await isEspressifProject(projectDir, observer));
 
   let existing = '';
@@ -1893,6 +1953,7 @@ export async function ensureClangdArgs(projectDir) {
   if (!projectDir) {
     return;
   }
+  const packagesDir = await getProjectPackagesDir(projectDir);
   // When cpptools is active, strip only the flags this extension manages
   if (getActiveBackendId() !== 'clangd') {
     const config = vscode.workspace.getConfiguration('clangd');
@@ -1901,7 +1962,6 @@ export async function ensureClangdArgs(projectDir) {
     const inspectedPath = config.inspect('path');
     const workspacePath = inspectedPath?.workspaceValue;
     if (typeof workspacePath === 'string') {
-      const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
       const relativePath = path.relative(packagesDir, workspacePath);
       const isInsidePackages =
         relativePath &&
@@ -1941,7 +2001,7 @@ export async function ensureClangdArgs(projectDir) {
 
   // Use Espressif's clangd when available — it has native Xtensa / ESP RISC-V
   // support which the stock clangd lacks.
-  const espClangd = await findEspClangd();
+  const espClangd = await findEspClangd(packagesDir);
   if (espClangd) {
     const inspected = config.inspect('path');
     const currentPath = inspected
@@ -1963,7 +2023,7 @@ export async function ensureClangdArgs(projectDir) {
   // --query-driver: let clangd query PlatformIO cross-compilers for built-in
   // include paths (C++ stdlib, GCC internals, sysroot). Without this, clangd
   // can't resolve system headers for embedded targets like xtensa, arm, riscv.
-  const pioDir = toFwd(pioNodeHelpers.core.getCoreDir());
+  const pioDir = toFwd(path.dirname(packagesDir));
   const queryDriverGlob = [
     `${pioDir}/packages/toolchain-*/bin/*`,
     `${pioDir}/packages/tool-*/bin/*`,
