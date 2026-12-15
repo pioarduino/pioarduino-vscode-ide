@@ -2040,10 +2040,10 @@ export async function ensureClangdArgs(projectDir) {
   // --query-driver: let clangd query PlatformIO cross-compilers for built-in
   // include paths (C++ stdlib, GCC internals, sysroot). Without this, clangd
   // can't resolve system headers for embedded targets like xtensa, arm, riscv.
-  const pioDir = toFwd(path.dirname(packagesDir));
+  const packagesDirGlob = toFwd(packagesDir);
   const queryDriverGlob = [
-    `${pioDir}/packages/toolchain-*/bin/*`,
-    `${pioDir}/packages/tool-*/bin/*`,
+    `${packagesDirGlob}/toolchain-*/bin/*`,
+    `${packagesDirGlob}/tool-*/bin/*`,
   ].join(',');
   const queryDriverFlag = `--query-driver=${queryDriverGlob}`;
   changed = upsertArg(newArgs, '--query-driver=', queryDriverFlag) || changed;

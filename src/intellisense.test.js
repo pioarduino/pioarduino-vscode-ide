@@ -1002,6 +1002,30 @@ describe('extension-managed clangd path cleanup', () => {
     expect(workspacePath).toBe(userPath);
     expect(state.has(managedPathKey)).toBe(false);
   });
+
+  it('preserves the selected packages directory spelling in query-driver globs', async () => {
+    setBackend('clangd');
+    const packagesDir = '/custom/core/Packages';
+    fsMock.readFile.mockResolvedValue(
+      JSON.stringify([
+        {
+          directory: projectDir,
+          file: path.join(projectDir, 'src', 'main.cpp'),
+          arguments: [`${packagesDir}/toolchain-esp32/bin/xtensa-esp32-elf-g++`],
+        },
+      ]),
+    );
+
+    await ensureClangdArgs(projectDir);
+
+    expect(config.update).toHaveBeenCalledWith(
+      'arguments',
+      expect.arrayContaining([
+        `--query-driver=${packagesDir}/toolchain-*/bin/*,${packagesDir}/tool-*/bin/*`,
+      ]),
+      vscode.ConfigurationTarget.Workspace,
+    );
+  });
 });
 
 // ─── fixupCompileCommands: ESP injection gating ───────────────────────────────
