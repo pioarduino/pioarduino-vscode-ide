@@ -30,6 +30,7 @@ const TOOLCHAIN_LIBC_FILTER_RE = [
   /xtensa-esp-elf[/\\]include$/,
   /riscv\d+-esp-elf[/\\]include$/,
 ];
+const MANAGED_CLANGD_PATH_KEY = 'intellisense.managedClangdPath';
 
 function isToolchainLibcPath(p) {
   return TOOLCHAIN_LIBC_FILTER_RE.some((re) => re.test(p));
@@ -319,13 +320,17 @@ async function getProjectPackagesDir(projectDir, entries = undefined) {
         path.join(projectDir, 'compile_commands.json'),
         'utf-8',
       );
-      entries = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      entries = Array.isArray(parsed) ? parsed : [];
     } catch {
       entries = [];
     }
   }
 
   for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      continue;
+    }
     const args = Array.isArray(entry.arguments)
       ? entry.arguments
       : typeof entry.command === 'string'
@@ -360,6 +365,29 @@ async function getProjectPackagesDir(projectDir, entries = undefined) {
   }
 
   return path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+}
+
+async function clearManagedClangdPath(config) {
+  const workspaceState = extension.context?.workspaceState;
+  if (!workspaceState) {
+    return;
+  }
+
+  const managedPath = workspaceState.get(MANAGED_CLANGD_PATH_KEY);
+  const workspacePath = config.inspect('path')?.workspaceValue;
+  if (typeof managedPath === 'string' && workspacePath === managedPath) {
+    await config.update('path', undefined, vscode.ConfigurationTarget.Workspace);
+  }
+
+  // Drop the ownership marker even if the user has since changed the value.
+  await workspaceState.update(MANAGED_CLANGD_PATH_KEY, undefined);
+}
+
+async function rememberManagedClangdPath(value) {
+  const workspaceState = extension.context?.workspaceState;
+  if (workspaceState) {
+    await workspaceState.update(MANAGED_CLANGD_PATH_KEY, value);
+  }
 }
 
 /**
@@ -1953,25 +1981,10 @@ export async function ensureClangdArgs(projectDir) {
   if (!projectDir) {
     return;
   }
-  const packagesDir = await getProjectPackagesDir(projectDir);
   // When cpptools is active, strip only the flags this extension manages
   if (getActiveBackendId() !== 'clangd') {
     const config = vscode.workspace.getConfiguration('clangd');
-
-    // Remove clangd.path only when it points to an extension-managed binary
-    const inspectedPath = config.inspect('path');
-    const workspacePath = inspectedPath?.workspaceValue;
-    if (typeof workspacePath === 'string') {
-      const relativePath = path.relative(packagesDir, workspacePath);
-      const isInsidePackages =
-        relativePath &&
-        relativePath !== '..' &&
-        !relativePath.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relativePath);
-      if (isInsidePackages) {
-        await config.update('path', undefined, vscode.ConfigurationTarget.Workspace);
-      }
-    }
+    await clearManagedClangdPath(config);
 
     // Strip only --compile-commands-dir and --query-driver from arguments
     const inspectedArgs = config.inspect('arguments');
@@ -1994,6 +2007,7 @@ export async function ensureClangdArgs(projectDir) {
   if (!isBackendExtensionInstalled()) {
     return;
   }
+  const packagesDir = await getProjectPackagesDir(projectDir);
   const config = vscode.workspace.getConfiguration('clangd');
   const currentArgs = config.get('arguments') || [];
   const newArgs = [...currentArgs];
@@ -2009,7 +2023,10 @@ export async function ensureClangdArgs(projectDir) {
       : undefined;
     if (currentPath !== espClangd) {
       await config.update('path', espClangd, vscode.ConfigurationTarget.Workspace);
+      await rememberManagedClangdPath(espClangd);
     }
+  } else {
+    await clearManagedClangdPath(config);
   }
 
   // --compile-commands-dir: point clangd to the processed compile_commands.json
