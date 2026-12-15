@@ -13,6 +13,7 @@ import {
   disposeAllIdfWatchers,
   disposeClangdCcWatcher,
   disposeIdfCcWatcher,
+  ensureClangdArgs,
   ensureCompileCommands,
   fixupCompileCommands,
   getActiveBackend,
@@ -69,6 +70,12 @@ jest.mock('./constants', () => ({
 jest.mock('./main', () => ({
   extension: {
     getConfiguration: jest.fn(),
+    context: {
+      workspaceState: {
+        get: jest.fn(),
+        update: jest.fn(),
+      },
+    },
   },
 }));
 
@@ -879,6 +886,145 @@ describe('Database freshness validation', () => {
     expect(fsMock.readFile).toHaveBeenCalledWith(windowsClangdPath, 'utf8');
     // Should not warn because Windows comparison is case-insensitive
     expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('extension-managed clangd path cleanup', () => {
+  const projectDir = '/workspace/project';
+  const projectCoreCompiler =
+    '/custom/core/packages/toolchain-esp32/bin/xtensa-esp32-elf-g++';
+  const projectClangd = '/custom/core/packages/tool-clangd-esp/bin/clangd';
+  const legacyCoreClangd = '/home/user/.platformio/packages/tool-clangd-esp/bin/clangd';
+  const managedPathKey = 'intellisense.managedClangdPath';
+
+  let state;
+  let workspacePath;
+  let config;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    state = new Map();
+    workspacePath = undefined;
+    extension.context.workspaceState.get.mockImplementation((key) => state.get(key));
+    extension.context.workspaceState.update.mockImplementation(async (key, value) => {
+      if (value === undefined) {
+        state.delete(key);
+      } else {
+        state.set(key, value);
+      }
+    });
+    config = {
+      get: jest.fn((key) => (key === 'arguments' ? [] : undefined)),
+      inspect: jest.fn((key) =>
+        key === 'path' ? { workspaceValue: workspacePath } : { workspaceValue: [] },
+      ),
+      update: jest.fn(async (key, value) => {
+        if (key === 'path') {
+          workspacePath = value;
+        }
+      }),
+    };
+    vscode.workspace.getConfiguration.mockReturnValue(config);
+    vscode.ConfigurationTarget = { Workspace: 1 };
+    setExtensionInstalled(true);
+    fsMock.access.mockImplementation(async (filePath) => {
+      if (filePath === projectClangd) {
+        return;
+      }
+      throw new Error('not found');
+    });
+  });
+
+  it('clears a tracked project-core path without relying on current core resolution', async () => {
+    setBackend('clangd');
+    fsMock.readFile.mockResolvedValue(
+      JSON.stringify([
+        {
+          directory: projectDir,
+          file: path.join(projectDir, 'src', 'main.cpp'),
+          arguments: [projectCoreCompiler],
+        },
+      ]),
+    );
+
+    await ensureClangdArgs(projectDir);
+
+    expect(workspacePath).toBe(projectClangd);
+    expect(state.get(managedPathKey)).toBe(projectClangd);
+
+    // Cleanup must recognize the exact project-core path previously written
+    // without re-reading the database or consulting the global-core fallback.
+    setBackend('cpptools');
+    await ensureClangdArgs(projectDir);
+
+    expect(config.update).toHaveBeenCalledWith(
+      'path',
+      undefined,
+      vscode.ConfigurationTarget.Workspace,
+    );
+    expect(workspacePath).toBeUndefined();
+    expect(state.has(managedPathKey)).toBe(false);
+    expect(fsMock.readFile).toHaveBeenCalledTimes(1);
+    expect(pioNodeHelpers.core.getCoreDir).not.toHaveBeenCalled();
+  });
+
+  it('clears a tracked global-core path without resolving the project core', async () => {
+    setBackend('cpptools');
+    workspacePath = legacyCoreClangd;
+    state.set(managedPathKey, legacyCoreClangd);
+
+    await ensureClangdArgs(projectDir);
+
+    expect(config.update).toHaveBeenCalledWith(
+      'path',
+      undefined,
+      vscode.ConfigurationTarget.Workspace,
+    );
+    expect(workspacePath).toBeUndefined();
+    expect(state.has(managedPathKey)).toBe(false);
+    expect(fsMock.readFile).not.toHaveBeenCalled();
+    expect(pioNodeHelpers.core.getCoreDir).not.toHaveBeenCalled();
+  });
+
+  it('preserves a user-configured path that differs from the tracked extension path', async () => {
+    const userPath = '/custom/user/clangd';
+    setBackend('cpptools');
+    workspacePath = userPath;
+    state.set(managedPathKey, legacyCoreClangd);
+
+    await ensureClangdArgs(projectDir);
+
+    expect(config.update).not.toHaveBeenCalledWith(
+      'path',
+      undefined,
+      vscode.ConfigurationTarget.Workspace,
+    );
+    expect(workspacePath).toBe(userPath);
+    expect(state.has(managedPathKey)).toBe(false);
+  });
+
+  it('preserves the selected packages directory spelling in query-driver globs', async () => {
+    setBackend('clangd');
+    const packagesDir = '/custom/core/Packages';
+    fsMock.readFile.mockResolvedValue(
+      JSON.stringify([
+        {
+          directory: projectDir,
+          file: path.join(projectDir, 'src', 'main.cpp'),
+          arguments: [`${packagesDir}/toolchain-esp32/bin/xtensa-esp32-elf-g++`],
+        },
+      ]),
+    );
+
+    await ensureClangdArgs(projectDir);
+
+    expect(config.update).toHaveBeenCalledWith(
+      'arguments',
+      expect.arrayContaining([
+        `--query-driver=${packagesDir}/toolchain-*/bin/*,${packagesDir}/tool-*/bin/*`,
+      ]),
+      vscode.ConfigurationTarget.Workspace,
+    );
   });
 });
 

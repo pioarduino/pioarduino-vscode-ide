@@ -4,6 +4,23 @@ All notable changes to the **pioarduino IDE** VSCode extension are documented in
 
 ---
 
+## [1.4.11] - 2026-12-15
+
+### 🐛 Bug Fix
+
+- **Project-specific clangd paths** - Keep clangd compilation database and query-driver
+  paths within the active project's PlatformIO core directory.
+
+---
+
+## [1.4.10] - 2026-11-28
+
+### 🐛 Update
+
+- **Update dep pioarduino-vscode-debug** - show RISC-V CSR bit-field definitions in register panel
+
+---
+
 ## [1.4.9] - 2026-11-27
 
 ### ✨ New Features

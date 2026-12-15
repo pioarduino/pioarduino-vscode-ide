@@ -30,6 +30,7 @@ const TOOLCHAIN_LIBC_FILTER_RE = [
   /xtensa-esp-elf[/\\]include$/,
   /riscv\d+-esp-elf[/\\]include$/,
 ];
+const MANAGED_CLANGD_PATH_KEY = 'intellisense.managedClangdPath';
 
 function isToolchainLibcPath(p) {
   return TOOLCHAIN_LIBC_FILTER_RE.some((re) => re.test(p));
@@ -300,6 +301,93 @@ export async function ensureCompileCommands(projectDir, observer, envDir) {
     'pioarduino: Build your project first to generate compile_commands.json for clangd IntelliSense.',
   );
   observer.rebuildIndex({ force: true });
+}
+
+/**
+ * Resolve the PlatformIO packages directory used by a project's compiler.
+ *
+ * `core.getCoreDir()` is the extension's configured/global PlatformIO core,
+ * which can differ from the effective `core_dir` in a project's
+ * platformio.ini. The original compilation database records the actual
+ * compiler path, so use its `<core>/packages/<toolchain>/bin/...` location as
+ * the project-specific source of truth. Fall back to the extension core when
+ * a database is unavailable or does not contain a path into a tool package.
+ */
+async function getProjectPackagesDir(projectDir, entries = undefined) {
+  if (!Array.isArray(entries)) {
+    try {
+      const raw = await fs.readFile(
+        path.join(projectDir, 'compile_commands.json'),
+        'utf-8',
+      );
+      const parsed = JSON.parse(raw);
+      entries = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      entries = [];
+    }
+  }
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      continue;
+    }
+    const args = Array.isArray(entry.arguments)
+      ? entry.arguments
+      : typeof entry.command === 'string'
+        ? shellTokenize(entry.command)
+        : [];
+    const compiler = args[0];
+    if (!compiler) {
+      continue;
+    }
+
+    // Bare compiler names do not identify their owning core. Relative paths
+    // can, but only after resolving them against the command's working dir.
+    const compilerPath = path.isAbsolute(compiler)
+      ? compiler
+      : compiler.includes('/') || compiler.includes('\\')
+        ? path.resolve(entry.directory || projectDir, compiler)
+        : undefined;
+    if (!compilerPath) {
+      continue;
+    }
+
+    const binDir = path.dirname(compilerPath);
+    const packageDir = path.dirname(binDir);
+    const packageName = path.basename(packageDir);
+    if (
+      path.basename(binDir).toLowerCase() === 'bin' &&
+      (packageName.startsWith('toolchain-') || packageName.startsWith('tool-')) &&
+      path.basename(path.dirname(packageDir)).toLowerCase() === 'packages'
+    ) {
+      return path.dirname(packageDir);
+    }
+  }
+
+  return path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+}
+
+async function clearManagedClangdPath(config) {
+  const workspaceState = extension.context?.workspaceState;
+  if (!workspaceState) {
+    return;
+  }
+
+  const managedPath = workspaceState.get(MANAGED_CLANGD_PATH_KEY);
+  const workspacePath = config.inspect('path')?.workspaceValue;
+  if (typeof managedPath === 'string' && workspacePath === managedPath) {
+    await config.update('path', undefined, vscode.ConfigurationTarget.Workspace);
+  }
+
+  // Drop the ownership marker even if the user has since changed the value.
+  await workspaceState.update(MANAGED_CLANGD_PATH_KEY, undefined);
+}
+
+async function rememberManagedClangdPath(value) {
+  const workspaceState = extension.context?.workspaceState;
+  if (workspaceState) {
+    await workspaceState.update(MANAGED_CLANGD_PATH_KEY, value);
+  }
 }
 
 /**
@@ -982,7 +1070,7 @@ export async function fixupCompileCommands(projectDir, envDir) {
   }
 
   const resolveCache = new Map();
-  const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+  const packagesDir = await getProjectPackagesDir(projectDir, entries);
 
   async function resolveCompiler(bare) {
     if (resolveCache.has(bare)) {
@@ -1337,8 +1425,7 @@ export async function fixupCompileCommands(projectDir, envDir) {
  *
  * Returns the absolute path to the clangd binary, or null if not found.
  */
-async function findEspClangd() {
-  const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
+async function findEspClangd(packagesDir) {
   const exe = IS_WINDOWS ? 'clangd.exe' : 'clangd';
   const candidates = [
     path.join(packagesDir, 'tool-clangd-esp', 'bin', exe),
@@ -1757,7 +1844,8 @@ export async function ensureClangdConfig(projectDir, observer) {
     return;
   }
   const configPath = path.join(projectDir, '.clangd');
-  const espClangd = await findEspClangd();
+  const packagesDir = await getProjectPackagesDir(projectDir);
+  const espClangd = await findEspClangd(packagesDir);
   const useEspFlags = !!espClangd && (await isEspressifProject(projectDir, observer));
 
   let existing = '';
@@ -1896,22 +1984,7 @@ export async function ensureClangdArgs(projectDir) {
   // When cpptools is active, strip only the flags this extension manages
   if (getActiveBackendId() !== 'clangd') {
     const config = vscode.workspace.getConfiguration('clangd');
-
-    // Remove clangd.path only when it points to an extension-managed binary
-    const inspectedPath = config.inspect('path');
-    const workspacePath = inspectedPath?.workspaceValue;
-    if (typeof workspacePath === 'string') {
-      const packagesDir = path.join(pioNodeHelpers.core.getCoreDir(), 'packages');
-      const relativePath = path.relative(packagesDir, workspacePath);
-      const isInsidePackages =
-        relativePath &&
-        relativePath !== '..' &&
-        !relativePath.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relativePath);
-      if (isInsidePackages) {
-        await config.update('path', undefined, vscode.ConfigurationTarget.Workspace);
-      }
-    }
+    await clearManagedClangdPath(config);
 
     // Strip only --compile-commands-dir and --query-driver from arguments
     const inspectedArgs = config.inspect('arguments');
@@ -1934,6 +2007,7 @@ export async function ensureClangdArgs(projectDir) {
   if (!isBackendExtensionInstalled()) {
     return;
   }
+  const packagesDir = await getProjectPackagesDir(projectDir);
   const config = vscode.workspace.getConfiguration('clangd');
   const currentArgs = config.get('arguments') || [];
   const newArgs = [...currentArgs];
@@ -1941,7 +2015,7 @@ export async function ensureClangdArgs(projectDir) {
 
   // Use Espressif's clangd when available — it has native Xtensa / ESP RISC-V
   // support which the stock clangd lacks.
-  const espClangd = await findEspClangd();
+  const espClangd = await findEspClangd(packagesDir);
   if (espClangd) {
     const inspected = config.inspect('path');
     const currentPath = inspected
@@ -1949,7 +2023,10 @@ export async function ensureClangdArgs(projectDir) {
       : undefined;
     if (currentPath !== espClangd) {
       await config.update('path', espClangd, vscode.ConfigurationTarget.Workspace);
+      await rememberManagedClangdPath(espClangd);
     }
+  } else {
+    await clearManagedClangdPath(config);
   }
 
   // --compile-commands-dir: point clangd to the processed compile_commands.json
@@ -1963,10 +2040,10 @@ export async function ensureClangdArgs(projectDir) {
   // --query-driver: let clangd query PlatformIO cross-compilers for built-in
   // include paths (C++ stdlib, GCC internals, sysroot). Without this, clangd
   // can't resolve system headers for embedded targets like xtensa, arm, riscv.
-  const pioDir = toFwd(pioNodeHelpers.core.getCoreDir());
+  const packagesDirGlob = toFwd(packagesDir);
   const queryDriverGlob = [
-    `${pioDir}/packages/toolchain-*/bin/*`,
-    `${pioDir}/packages/tool-*/bin/*`,
+    `${packagesDirGlob}/toolchain-*/bin/*`,
+    `${packagesDirGlob}/tool-*/bin/*`,
   ].join(',');
   const queryDriverFlag = `--query-driver=${queryDriverGlob}`;
   changed = upsertArg(newArgs, '--query-driver=', queryDriverFlag) || changed;
