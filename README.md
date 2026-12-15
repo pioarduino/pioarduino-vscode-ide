@@ -7,7 +7,7 @@
 
 ## Why use this fork?
 
-Wondering how this differs from the official PlatformIO IDE and why you might want to switch? 
+Wondering how this differs from the official PlatformIO IDE and why you might want to switch?
 Read the full breakdown: [**pioarduino-vscode-ide vs. PlatformIO IDE: Understanding the Added Value**](WHY_THIS_FORK.md).
 
 
